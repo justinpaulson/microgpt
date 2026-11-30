@@ -73,7 +73,7 @@ parser = OptionParser.new do |opts|
   opts.on("--top-k K", Integer, "Sample only from the K most likely tokens") { |v| options[:top_k] = v }
   opts.on("--top-p P", Float, "Sample only from the most likely tokens that together reach probability P") { |v| options[:top_p] = v }
   opts.on("--length N", Integer, "Tokens to generate for generate command (default: 300)") { |v| options[:length] = v }
-  opts.on("--lr RATE", Float, "Learning rate: the peak of the schedule (default: 0.003, or the model's)") { |v| options[:lr] = v }
+  opts.on("--lr RATE", Float, "Learning rate: the peak of the schedule (default: 0.003, 0.001 for large, or the model's)") { |v| options[:lr] = v }
   opts.on("--batch N", Integer, "Text windows averaged per training step (default: 1, or the model's)") { |v| options[:batch] = v }
   opts.on("--clip NORM", Float, "Clip gradients to this norm; 0 turns it off (default: 1.0, or the model's)") { |v| options[:clip] = v }
   opts.on("--warmup N", Integer, "Steps to warm up the learning rate (default: 10% of --steps, at most 100)") { |v| options[:warmup] = v }
@@ -137,7 +137,7 @@ def load_or_create_model(options)
     bpe_info = MicroGPT::Tokenizer.bpe? ? " | BPE vocab #{config.vocab_size}" : ""
     puts "Creating new #{options[:size]} model..."
     model = MicroGPT::Model.new(config)
-    settings = { lr: options[:lr] || MicroGPT::SCHEDULED_LR, batch_size: options[:batch], grad_clip: options[:clip] }.compact
+    settings = { lr: options[:lr] || MicroGPT::SCHEDULED_LR.fetch(options[:size]), batch_size: options[:batch], grad_clip: options[:clip] }.compact
     trainer = MicroGPT.build_trainer(model, fused: options[:fused], **settings)
     puts "  #{model.num_params} params | #{config.n_layer}L/#{config.n_embd}D/#{config.n_head}H/#{config.block_size}ctx#{bpe_info}"
     puts "  engine: #{engine_label(trainer)}"

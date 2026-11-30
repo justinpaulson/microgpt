@@ -68,12 +68,12 @@ module MicroGPT
     end
   end
 
-  # Learning rates the CLI uses when none is given. Measured on generated
-  # stories and conversations (see the commit that set them): with the
+  # Learning rates the CLI uses when none is given, measured on generated
+  # stories and conversations (see the commits that set them). With the
   # warmup and cosine decay of CosineSchedule, a peak of 3e-3 gave 9-14%
-  # lower validation loss than 1e-3; at a constant rate, 3e-3 was worse
-  # than 1e-3.
-  SCHEDULED_LR = 3e-3
+  # lower validation loss than 1e-3 for the tiny to medium presets but 9%
+  # higher for large; at a constant rate, 3e-3 was worse than 1e-3.
+  SCHEDULED_LR = { tiny: 3e-3, small: 3e-3, medium: 3e-3, large: 1e-3 }.freeze
   CONSTANT_LR = 1e-3
 
   # A fixed learning-rate multiplier, e.g. to train at a lower constant rate
