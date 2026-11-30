@@ -31,6 +31,15 @@ class TokenizerTest < MicroGPTTest
     end
   end
 
+  def test_bpe_save_and_load
+    bpe = train_bpe
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'bpe.json')
+      bpe.save(path)
+      assert_equal bpe.merges, MicroGPT::BPE.load(path).merges
+    end
+  end
+
   private
 
   def train_bpe

@@ -38,6 +38,25 @@ class CLITest < MicroGPTTest
     end
   end
 
+  def test_convert_legacy_checkpoint
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'old.bin')
+      trainer = build_trainer(build_model, fused: false)
+      train(trainer, 3)
+      write_legacy_checkpoint(path, trainer.model, trainer)
+
+      out, status = Open3.capture2e(RbConfig.ruby, BIN, 'generate', '--model', path, 'hi')
+      refute status.success?
+      assert_match(/microgpt convert --model/, out)
+
+      out = run_cli('convert', '--model', path)
+      assert_match(/Converted/, out)
+      assert MicroGPT::Checkpoint.legacy?(File.binread("#{path}.legacy")), 'original kept as backup'
+      assert_match(/step 3/, run_cli('generate', '--model', path, '--length', '5', 'hi'))
+      assert_match(/already in the current format/, run_cli('convert', '--model', path))
+    end
+  end
+
   private
 
   def run_cli(*args)

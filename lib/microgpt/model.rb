@@ -46,9 +46,16 @@ module MicroGPT
       tokens
     end
 
+    # [name, tensor] pairs for every parameter, in the order the fused
+    # kernel lays them out. Names are used as checkpoint tensor names.
+    def named_params
+      [['wte', @wte], ['wpe', @wpe], ['lm_head', @lm_head]] +
+        @layers.each_with_index.flat_map { |layer, i| layer.map { |key, t| ["layers.#{i}.#{key}", t] } }
+    end
+
     # Flat list of all parameter tensors (for optimizer)
     def param_tensors
-      [@wte, @wpe, @lm_head] + @layers.flat_map(&:values)
+      named_params.map(&:last)
     end
 
     def num_params

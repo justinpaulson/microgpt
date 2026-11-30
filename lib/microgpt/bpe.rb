@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'json'
+
 # Byte Pair Encoding tokenizer for MicroGPT.
 # Learns common byte sequences and merges them into single tokens.
 # This lets the model think in words/subwords instead of individual characters.
@@ -132,11 +134,11 @@ module MicroGPT
     end
 
     def save(path)
-      File.binwrite(path, Marshal.dump(@merges))
+      File.write(path, JSON.generate(@merges))
     end
 
     def self.load(path)
-      new(Marshal.load(File.binread(path)))
+      new(JSON.parse(File.read(path)))
     end
   end
 end

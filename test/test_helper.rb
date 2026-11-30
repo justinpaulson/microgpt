@@ -48,6 +48,17 @@ class MicroGPTTest < Minitest::Test
     model.param_tensors.map { |p| p.data.dup }
   end
 
+  # Write a checkpoint the way MicroGPT did before format version 2.
+  def write_legacy_checkpoint(path, model, trainer)
+    data = {
+      config: model.config.to_h,
+      weights: model.param_tensors.map { |p| p.data.dup },
+      trainer: trainer.state,
+      bpe_merges: MicroGPT::Tokenizer.bpe? ? MicroGPT::Tokenizer.bpe.merges : nil,
+    }
+    File.binwrite(path, Marshal.dump(data))
+  end
+
   # The tokenizer is global; keep one test's BPE out of the next.
   def teardown
     MicroGPT::Tokenizer.use_bpe(nil)

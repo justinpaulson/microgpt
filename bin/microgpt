@@ -57,6 +57,7 @@ parser = OptionParser.new do |opts|
       train <file> [file2 ...]   Train on text files
       chat                       Interactive chat with background training
       generate [prompt]          Generate text (reads stdin if no prompt given)
+      convert                    Convert an old-format checkpoint (see --model)
 
     Models: use --model with a name, prefix, or path:
       --model medium_v1          matches checkpoints/medium_v1.bin
@@ -95,7 +96,12 @@ end
 def load_or_create_model(options)
   if MicroGPT::Checkpoint.exists?(options[:model_path])
     puts "Loading model from #{options[:model_path]}..."
-    model, trainer = MicroGPT::Checkpoint.load(options[:model_path], fused: options[:fused])
+    begin
+      model, trainer = MicroGPT::Checkpoint.load(options[:model_path], fused: options[:fused])
+    rescue MicroGPT::Checkpoint::FormatError => e
+      puts e.message
+      exit 1
+    end
     bpe_info = MicroGPT::Tokenizer.bpe? ? " | BPE vocab #{MicroGPT::Tokenizer.vocab_size}" : ""
     puts "  #{model.num_params} params | step #{trainer.step} | corpus #{trainer.corpus.length} bytes#{bpe_info}"
     puts "  engine: #{engine_label(trainer)}"
@@ -204,6 +210,36 @@ when "generate"
 
   tokens = trainer.generate(prompt_tokens, max_len: options[:length], temperature: options[:temperature])
   puts MicroGPT::Tokenizer.decode(tokens)
+
+when "convert"
+  path = options[:model_path]
+  unless File.exist?(path)
+    puts "No model found at #{path}"
+    exit 1
+  end
+  unless MicroGPT::Checkpoint.legacy?(File.binread(path))
+    puts "#{path} is already in the current format."
+    exit 0
+  end
+
+  # Marshal.load can run code: this is the one place old files are read,
+  # and only when asked for by name.
+  model, trainer = MicroGPT::Checkpoint.load(path, fused: false, allow_legacy: true)
+  old_size = File.size(path)
+  backup = "#{path}.legacy"
+  FileUtils.cp(path, backup)
+  size = MicroGPT::Checkpoint.save(path, model: model, trainer: trainer)
+
+  # Read the new file back before reporting success
+  reloaded, = MicroGPT::Checkpoint.load(path, fused: false)
+  unless reloaded.param_tensors.map(&:data) == model.param_tensors.map(&:data)
+    FileUtils.cp(backup, path)
+    puts "Conversion check failed; #{path} restored from #{backup}."
+    exit 1
+  end
+
+  puts "Converted #{path}: #{old_size} -> #{size} bytes (#{format('%.1f', old_size.to_f / size)}x smaller)"
+  puts "The original is kept at #{backup}; delete it once you're happy with the new file."
 
 else
   puts parser.help
