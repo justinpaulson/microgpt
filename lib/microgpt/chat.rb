@@ -2,7 +2,7 @@
 
 module MicroGPT
   class Chat
-    def initialize(model, trainer, checkpoint_path: nil, training: true)
+    def initialize(model, trainer, checkpoint_path: nil, training: true, top_k: nil, top_p: nil)
       @model = model
       @trainer = trainer
       @checkpoint_path = checkpoint_path
@@ -11,6 +11,7 @@ module MicroGPT
       @train_thread = nil
       @training_mutex = Mutex.new
       @losses = []
+      @sampling = { top_k: top_k, top_p: top_p }.compact
     end
 
     def run
@@ -105,7 +106,7 @@ module MicroGPT
       output_tokens = @trainer.generate(
         prompt_tokens,
         max_len: 150,
-        temperature: @temperature,
+        temperature: @temperature, **@sampling,
         stop_sequence: "\nYou:"
       )
 
@@ -120,7 +121,7 @@ module MicroGPT
       sample = nil
       @training_mutex.synchronize do
         # Start from a newline character
-        tokens = @trainer.generate([10], max_len: len, temperature: @temperature)
+        tokens = @trainer.generate([10], max_len: len, temperature: @temperature, **@sampling)
         sample = Tokenizer.decode(tokens)
       end
       puts "\n--- sample (#{len} tokens) ---"

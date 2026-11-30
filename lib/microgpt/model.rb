@@ -29,10 +29,11 @@ module MicroGPT
     end
 
     # Autoregressive text generation (see Sampling.generate)
-    def generate(prompt_tokens, max_len: 200, temperature: 0.8, stop_sequence: nil)
+    def generate(prompt_tokens, max_len: 200, temperature: 0.8, stop_sequence: nil, top_k: nil, top_p: nil)
       MicroGPT.no_grad do
         Sampling.generate(prompt_tokens, block_size: @config.block_size, max_len: max_len,
-                                         temperature: temperature, stop_sequence: stop_sequence) do |ctx|
+                                         temperature: temperature, stop_sequence: stop_sequence,
+                                         top_k: top_k, top_p: top_p) do |ctx|
           forward_logits(ctx)
         end
       end

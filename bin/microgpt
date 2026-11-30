@@ -70,6 +70,8 @@ parser = OptionParser.new do |opts|
   opts.on("--size SIZE", [:tiny, :small, :medium, :large], "Model size: tiny, small, medium, large (default: small)") { |v| options[:size] = v }
   opts.on("--steps N", Integer, "Training steps for train command (default: 1000)") { |v| options[:steps] = v }
   opts.on("--temperature T", Float, "Generation temperature (default: 0.8)") { |v| options[:temperature] = v }
+  opts.on("--top-k K", Integer, "Sample only from the K most likely tokens") { |v| options[:top_k] = v }
+  opts.on("--top-p P", Float, "Sample only from the most likely tokens that together reach probability P") { |v| options[:top_p] = v }
   opts.on("--length N", Integer, "Tokens to generate for generate command (default: 300)") { |v| options[:length] = v }
   opts.on("--lr RATE", Float, "Peak learning rate (default: 0.001, or the model's)") { |v| options[:lr] = v }
   opts.on("--batch N", Integer, "Text windows averaged per training step (default: 1, or the model's)") { |v| options[:batch] = v }
@@ -91,6 +93,8 @@ if options[:fused] && !MicroGPT.fused_available?
   puts "--fused needs the C extension. Build it with: rake compile"
   exit 1
 end
+
+sampling = { top_k: options[:top_k], top_p: options[:top_p] }.compact
 
 def engine_label(trainer)
   return "pure Ruby" unless defined?(MicroGPT::NATIVE)
@@ -207,7 +211,7 @@ when "train"
       puts ""
       report_val.call(last_loss)
       puts "\n  --- sample @ step #{step + 1} ---"
-      tokens = trainer.generate([10], max_len: 150, temperature: options[:temperature])
+      tokens = trainer.generate([10], max_len: 150, temperature: options[:temperature], **sampling)
       puts "  " + MicroGPT::Tokenizer.decode(tokens).gsub("\n", "\n  ")
       puts "  ---\n\n"
     end
@@ -226,7 +230,7 @@ when "chat"
   puts ""
   chat = MicroGPT::Chat.new(model, trainer,
     checkpoint_path: options[:model_path],
-    training: !options[:no_train])
+    training: !options[:no_train], **sampling)
   chat.run
 
 when "generate"
@@ -247,7 +251,7 @@ when "generate"
   prompt_tokens = prompt.empty? ? [10] : MicroGPT::Tokenizer.encode(prompt)
   puts "" if prompt.empty?
 
-  tokens = trainer.generate(prompt_tokens, max_len: options[:length], temperature: options[:temperature])
+  tokens = trainer.generate(prompt_tokens, max_len: options[:length], temperature: options[:temperature], **sampling)
   puts MicroGPT::Tokenizer.decode(tokens)
 
 when "convert"
