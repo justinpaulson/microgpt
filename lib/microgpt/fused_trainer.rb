@@ -75,24 +75,12 @@ module MicroGPT
       FusedKernel.forward(@handle, tokens)
     end
 
-    # Generate text autoregressively
+    # Generate text with the current weights (see Sampling.generate)
     def generate(prompt_tokens, max_len: 200, temperature: 0.8, stop_sequence: nil)
-      tokens = prompt_tokens.dup
-      stop_bytes = stop_sequence ? Tokenizer.encode(stop_sequence) : nil
-
-      max_len.times do
-        ctx = tokens.last(@config.block_size)
-        logits = forward_logits(ctx)
-
-        # Sample from logits
-        next_tok = sample_token(logits, temperature)
-        tokens << next_tok
-
-        if stop_bytes && tokens.length >= stop_bytes.length
-          break if tokens.last(stop_bytes.length) == stop_bytes
-        end
+      Sampling.generate(prompt_tokens, block_size: @config.block_size, max_len: max_len,
+                                       temperature: temperature, stop_sequence: stop_sequence) do |ctx|
+        forward_logits(ctx)
       end
-      tokens
     end
 
     # Serialize trainer state for checkpointing. Same format as Trainer#state;
@@ -144,26 +132,6 @@ module MicroGPT
         chunk = flat[offset, n]
         offset += n
         chunk
-      end
-    end
-
-    def sample_token(logits, temperature)
-      vs = logits.length
-      if temperature <= 0
-        logits.each_with_index.max_by(&:first).last
-      else
-        max_val = -Float::INFINITY
-        vs.times { |j| v = logits[j] / temperature; max_val = v if v > max_val }
-        probs = Array.new(vs)
-        sum = 0.0
-        vs.times do |j|
-          e = Math.exp(logits[j] / temperature - max_val)
-          probs[j] = e; sum += e
-        end
-        probs.map! { |p| p / sum }
-        r = rand; cum = 0.0
-        probs.each_with_index { |p, i| cum += p; return i if r <= cum }
-        vs - 1
       end
     end
   end
