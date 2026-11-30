@@ -9,6 +9,7 @@ checkpoints/
 
 # C extension build artifacts
 ext/microgpt/Makefile
+ext/microgpt/extconf.h
 ext/microgpt/*.o
 ext/microgpt/*.bundle
 ext/microgpt/*.so

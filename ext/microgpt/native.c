@@ -1,17 +1,28 @@
 #include "ruby.h"
+#include "extconf.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
 
-#ifdef HAVE_ACCELERATE
-#include <Accelerate/Accelerate.h>
+/* Matrix multiplication goes through CBLAS when extconf.rb found one
+ * (Accelerate on macOS, OpenBLAS/BLIS/ATLAS elsewhere); otherwise it uses
+ * the plain C loops below. */
+#ifdef USE_CBLAS
+#  ifdef HAVE_ACCELERATE
+#    include <Accelerate/Accelerate.h>
+#  else
+#    include <cblas.h>
+#  endif
+#endif
+#ifndef MICROGPT_BLAS
+#  define MICROGPT_BLAS "none"
 #endif
 
 /*
  * Native C accelerator for MicroGPT tensor operations.
  * All functions operate on flat Ruby Arrays of Floats.
  * Forward functions return new arrays; backward functions modify grad arrays in-place.
- * On macOS, uses Apple Accelerate (BLAS/AMX) for hardware-accelerated matmul.
+ * Matmul uses CBLAS when available (Accelerate on macOS, OpenBLAS elsewhere).
  */
 
 /* ======================== Helpers ======================== */
@@ -32,6 +43,77 @@ static void write_dbls(VALUE ary, const double *buf, long n) {
     for (long i = 0; i < n; i++) rb_ary_store(ary, i, DBL2NUM(buf[i]));
 }
 
+/* ======================== GEMM ======================== */
+
+/* C = alpha * op(A) @ op(B) + beta * C, all row-major, where op(X) is X or
+ * X^T, op(A) is (M,K), op(B) is (K,N), and lda/ldb/ldc are row strides (so a
+ * block of columns, like one attention head, can be used in place).
+ *
+ * Every matrix product in this file goes through here: CBLAS when extconf.rb
+ * found one, otherwise the loops below. As in BLAS, C is not read when
+ * beta == 0. The loops skip zero entries of op(A), which makes causal
+ * attention (zeros above the diagonal) cheaper without BLAS. */
+static void gemm(int trans_a, int trans_b, int M, int N, int K, double alpha,
+                 const double *A, int lda, const double *B, int ldb,
+                 double beta, double *C, int ldc) {
+#ifdef USE_CBLAS
+    cblas_dgemm(CblasRowMajor, trans_a ? CblasTrans : CblasNoTrans,
+                trans_b ? CblasTrans : CblasNoTrans,
+                M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+#else
+    for (int i = 0; i < M; i++) {
+        double *c = C + (size_t)i * ldc;
+        if (beta == 0.0) memset(c, 0, (size_t)N * sizeof(double));
+        else if (beta != 1.0) for (int j = 0; j < N; j++) c[j] *= beta;
+    }
+
+    if (!trans_b && !trans_a) {
+        /* Row i of C accumulates rows of B: contiguous inner loop */
+        for (int i = 0; i < M; i++) {
+            double *c = C + (size_t)i * ldc;
+            const double *a_row = A + (size_t)i * lda;
+            for (int p = 0; p < K; p++) {
+                double a = a_row[p];
+                if (a == 0.0) continue;
+                a *= alpha;
+                const double *b = B + (size_t)p * ldb;
+                for (int j = 0; j < N; j++) c[j] += a * b[j];
+            }
+        }
+    } else if (!trans_b) {
+        /* op(A) = A^T: a sum of outer products of row p of A and row p of B,
+         * which reads both contiguously */
+        for (int p = 0; p < K; p++) {
+            const double *a_row = A + (size_t)p * lda;
+            const double *b = B + (size_t)p * ldb;
+            for (int i = 0; i < M; i++) {
+                double a = a_row[i];
+                if (a == 0.0) continue;
+                a *= alpha;
+                double *c = C + (size_t)i * ldc;
+                for (int j = 0; j < N; j++) c[j] += a * b[j];
+            }
+        }
+    } else {
+        /* op(B) = B^T: C[i][j] is a dot product of op(A) row i and B row j */
+        for (int i = 0; i < M; i++) {
+            double *c = C + (size_t)i * ldc;
+            for (int j = 0; j < N; j++) {
+                const double *b = B + (size_t)j * ldb;
+                double dot = 0.0;
+                if (trans_a) {
+                    for (int p = 0; p < K; p++) dot += A[(size_t)p * lda + i] * b[p];
+                } else {
+                    const double *a = A + (size_t)i * lda;
+                    for (int p = 0; p < K; p++) dot += a[p] * b[p];
+                }
+                c[j] += alpha * dot;
+            }
+        }
+    }
+#endif
+}
+
 /* ======================== Matmul ======================== */
 
 /* matmul_forward(a, b, m, k, n) -> out
@@ -42,23 +124,7 @@ static VALUE natv_matmul_fwd(VALUE self, VALUE ra, VALUE rb, VALUE rm, VALUE rk,
     double *b = ary_to_dbls(rb, k * n);
     double *out = ALLOC_N(double, m * n);
 
-#ifdef HAVE_ACCELERATE
-    /* Apple AMX/NEON hardware-accelerated BLAS */
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                (int)m, (int)n, (int)k, 1.0, a, (int)k, b, (int)n, 0.0, out, (int)n);
-#else
-    memset(out, 0, m * n * sizeof(double));
-    for (long i = 0; i < m; i++) {
-        long ik = i * k, in_ = i * n;
-        for (long p = 0; p < k; p++) {
-            double aip = a[ik + p];
-            long pn = p * n;
-            for (long j = 0; j < n; j++) {
-                out[in_ + j] += aip * b[pn + j];
-            }
-        }
-    }
-#endif
+    gemm(0, 0, (int)m, (int)n, (int)k, 1.0, a, (int)k, b, (int)n, 0.0, out, (int)n);
 
     VALUE result = dbls_to_ary(out, m * n);
     xfree(a); xfree(b); xfree(out);
@@ -76,29 +142,10 @@ static VALUE natv_matmul_bwd(VALUE self, VALUE ra, VALUE rb, VALUE rdout,
     double *da = ary_to_dbls(rda, m * k);
     double *db = ary_to_dbls(rdb, k * n);
 
-#ifdef HAVE_ACCELERATE
     /* dA += dOut @ B^T : (m,n) @ (n,k) -> (m,k) */
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                (int)m, (int)k, (int)n, 1.0, dout, (int)n, b, (int)n, 1.0, da, (int)k);
+    gemm(0, 1, (int)m, (int)k, (int)n, 1.0, dout, (int)n, b, (int)n, 1.0, da, (int)k);
     /* dB += A^T @ dOut : (k,m) @ (m,n) -> (k,n) */
-    cblas_dgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
-                (int)k, (int)n, (int)m, 1.0, a, (int)k, dout, (int)n, 1.0, db, (int)n);
-#else
-    for (long i = 0; i < m; i++) {
-        long ik = i * k, in_ = i * n;
-        for (long p = 0; p < k; p++) {
-            double aip = a[ik + p];
-            double da_acc = 0.0;
-            long pn = p * n;
-            for (long j = 0; j < n; j++) {
-                double d = dout[in_ + j];
-                da_acc += d * b[pn + j];
-                db[pn + j] += aip * d;
-            }
-            da[ik + p] += da_acc;
-        }
-    }
-#endif
+    gemm(1, 0, (int)k, (int)n, (int)m, 1.0, a, (int)k, dout, (int)n, 1.0, db, (int)n);
 
     write_dbls(rda, da, m * k);
     write_dbls(rdb, db, k * n);
@@ -471,50 +518,31 @@ static VALUE natv_bpe_encode(VALUE self, VALUE rbytes, VALUE rmerges, VALUE rnum
 /* ---- Internal matmul helper: C = alpha*A@B + beta*C ---- */
 static void fused_matmul(const double *A, const double *B, double *C,
                          int M, int K, int N, double alpha, double beta) {
-#ifdef HAVE_ACCELERATE
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                M, N, K, alpha, A, K, B, N, beta, C, N);
-#else
-    if (beta == 0.0) {
-        memset(C, 0, (size_t)M * N * sizeof(double));
-    } else if (beta != 1.0) {
-        for (int i = 0; i < M * N; i++) C[i] *= beta;
-    }
-    for (int i = 0; i < M; i++) {
-        int ik = i * K, in_ = i * N;
-        for (int p = 0; p < K; p++) {
-            double aip = alpha * A[ik + p];
-            int pn = p * N;
-            for (int j = 0; j < N; j++)
-                C[in_ + j] += aip * B[pn + j];
-        }
-    }
-#endif
+    gemm(0, 0, M, N, K, alpha, A, K, B, N, beta, C, N);
 }
 
 /* ---- matmul backward: dA += alpha*dOut@B^T, dB += alpha*A^T@dOut ---- */
 static void fused_matmul_bwd(const double *A, const double *B, const double *dOut,
                               double *dA, double *dB, int M, int K, int N) {
-#ifdef HAVE_ACCELERATE
+#ifdef USE_CBLAS
     /* dA += dOut @ B^T : (M,N)@(N,K) -> (M,K) */
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                M, K, N, 1.0, dOut, N, B, N, 1.0, dA, K);
+    gemm(0, 1, M, K, N, 1.0, dOut, N, B, N, 1.0, dA, K);
     /* dB += A^T @ dOut : (K,M)@(M,N) -> (K,N) */
-    cblas_dgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
-                K, N, M, 1.0, A, K, dOut, N, 1.0, dB, N);
+    gemm(1, 0, K, N, M, 1.0, A, K, dOut, N, 1.0, dB, N);
 #else
+    /* Both in one pass over dOut */
     for (int i = 0; i < M; i++) {
-        int ik = i * K, in_ = i * N;
+        const double *a = A + (size_t)i * K, *d = dOut + (size_t)i * N;
+        double *da = dA + (size_t)i * K;
         for (int p = 0; p < K; p++) {
-            double aip = A[ik + p];
-            double da_acc = 0.0;
-            int pn = p * N;
+            const double *b = B + (size_t)p * N;
+            double *db = dB + (size_t)p * N;
+            double aip = a[p], acc = 0.0;
             for (int j = 0; j < N; j++) {
-                double d = dOut[in_ + j];
-                da_acc += d * B[pn + j];
-                dB[pn + j] += aip * d;
+                acc += d[j] * b[j];
+                db[j] += aip * d[j];
             }
-            dA[ik + p] += da_acc;
+            da[p] += acc;
         }
     }
 #endif
@@ -981,48 +1009,32 @@ static double fused_forward_pass(GPTModel *m, int T, int *input, int *targets) {
         /* Multi-head attention */
         double inv_sqrt_hd = 1.0 / sqrt((double)hd);
 
+        /* Head h is the column block [h*hd, (h+1)*hd) of q, k, v and
+         * head_outs, each (T, C): passing the block's start with row stride C
+         * lets gemm use it in place, as (T, hd) matrices. */
         for (int h = 0; h < H; h++) {
-            /* q_h, k_h, v_h are stored interleaved in the (T, C) arrays:
-             * For head h, column range [h*hd, (h+1)*hd) in the T*C array.
-             * We need to handle the split-heads layout.
-             *
-             * The Ruby code does split_cols which extracts contiguous sub-columns.
-             * q[i, h*hd..(h+1)*hd-1] for row i.
-             *
-             * For scores = q_h @ k_h^T where q_h is (T, hd) and k_h^T is (hd, T):
-             * scores[i][j] = sum_d q[i, h*hd+d] * k[j, h*hd+d]
-             */
             double *scores_h = attn_scores + h * T * T;
             double *probs_h  = attn_probs + h * T * T;
+            int col = h * hd;
 
-            /* Compute scores: Q_h @ K_h^T with scale and causal mask */
-            for (int i = 0; i < T; i++) {
-                for (int j = 0; j < T; j++) {
-                    if (j <= i) {
-                        double dot = 0.0;
-                        for (int d = 0; d < hd; d++)
-                            dot += q[i * C + h * hd + d] * k[j * C + h * hd + d];
-                        scores_h[i * T + j] = dot * inv_sqrt_hd;
-                    } else {
-                        scores_h[i * T + j] = -1e9;
-                    }
-                }
-            }
+            /* scores = Q_h @ K_h^T / sqrt(hd), then the causal mask */
+#ifdef USE_CBLAS
+            gemm(0, 1, T, T, hd, inv_sqrt_hd, q + col, C, k + col, C, 0.0, scores_h, T);
+#else
+            /* Without BLAS, compute only the unmasked entries (j <= i) */
+            for (int i = 0; i < T; i++)
+                gemm(0, 1, 1, i + 1, hd, inv_sqrt_hd, q + (size_t)i * C + col, C, k + col, C,
+                     0.0, scores_h + (size_t)i * T, T);
+#endif
+            for (int i = 0; i < T; i++)
+                for (int j = i + 1; j < T; j++)
+                    scores_h[i * T + j] = -1e9;
 
             /* Softmax over scores (each row) */
             fused_softmax_fwd(scores_h, probs_h, T, T);
 
-            /* head_out = attn_probs @ V_h: (T,T) @ (T,hd) -> (T,hd)
-             * But V_h columns are at v[i, h*hd..h*hd+hd-1]
-             * head_outs columns are at head_outs[i, h*hd..h*hd+hd-1] */
-            for (int i = 0; i < T; i++) {
-                for (int d = 0; d < hd; d++) {
-                    double sum = 0.0;
-                    for (int j = 0; j < T; j++)
-                        sum += probs_h[i * T + j] * v[j * C + h * hd + d];
-                    head_outs[i * C + h * hd + d] = sum;
-                }
-            }
+            /* head_out = probs @ V_h: (T,T) @ (T,hd) -> (T,hd) */
+            gemm(0, 0, T, hd, T, 1.0, probs_h, T, v + col, C, 0.0, head_outs + col, C);
         }
 
         /* attn_out = concat(head_outs) @ wo: (T,C) @ (C,C) -> (T,C) */
@@ -1255,70 +1267,30 @@ static void fused_backward_pass(GPTModel *m, int T, int *input, int *targets) {
 
         double inv_sqrt_hd = 1.0 / sqrt((double)hd);
 
+        double *d_raw = ALLOC_N(double, T * T);
         for (int h = 0; h < H; h++) {
             double *probs_h = attn_probs + h * T * T;
+            int col = h * hd;
 
-            /* ---- head_out = attn_probs @ v_h backward ---- */
-            /* d_head_outs columns [h*hd, (h+1)*hd) */
-            /* d_probs_h[i][j] += sum_d d_head_outs[i, h*hd+d] * v[j, h*hd+d] */
-            /* d_v[j, h*hd+d] += sum_i probs_h[i][j] * d_head_outs[i, h*hd+d] */
+            /* head_out = probs @ V_h backward:
+             *   d_probs  = d_head_out @ V_h^T   (into d_scores)
+             *   d_V_h   += probs^T @ d_head_out */
+            gemm(0, 1, T, T, hd, 1.0, d_head_outs + col, C, v + col, C, 0.0, d_scores, T);
+            gemm(1, 0, T, hd, T, 1.0, probs_h, T, d_head_outs + col, C, 1.0, d_v + col, C);
 
-            /* First compute d_scores via d_probs -> softmax_bwd -> d_scores */
-            /* But we need d_probs first */
+            /* Softmax backward: d_probs -> d_raw (gradient of the masked,
+             * scaled scores). Masked entries have probs == 0, so their
+             * gradient is already 0. */
+            memset(d_raw, 0, (size_t)T * T * sizeof(double));
+            fused_softmax_bwd(probs_h, d_scores, d_raw, T, T);
 
-            /* d_probs_h (T,T) and d_v_h accumulated into d_v */
-            memset(d_scores, 0, (size_t)T * T * sizeof(double));
-
-            /* Backward of: head_out[i,d] = sum_j probs_h[i,j] * v[j, h*hd+d] */
-            for (int i = 0; i < T; i++) {
-                for (int j = 0; j < T; j++) {
-                    double dp = 0.0;
-                    for (int d = 0; d < hd; d++) {
-                        double dho = d_head_outs[i * C + h * hd + d];
-                        dp += dho * v[j * C + h * hd + d];
-                        d_v[j * C + h * hd + d] += probs_h[i * T + j] * dho;
-                    }
-                    d_scores[i * T + j] = dp;
-                }
-            }
-
-            /* Softmax backward: d_scores -> d_attn_raw_scores */
-            /* d_scores currently holds d(L)/d(probs_h), we need d(L)/d(scores_h) */
-            /* softmax_bwd: dx[i,j] += sm_out[i,j] * (dout[i,j] - dot)
-             * where dot = sum_k dout[i,k] * sm_out[i,k] */
-            /* We reuse d_scores as both input and output here.
-             * Need a temp for the softmax backward. */
-            {
-                double *d_raw = ALLOC_N(double, T * T);
-                memset(d_raw, 0, (size_t)T * T * sizeof(double));
-                fused_softmax_bwd(probs_h, d_scores, d_raw, T, T);
-
-                /* Scale+mask backward: d_raw has gradient w.r.t. scaled+masked scores.
-                 * scale_mask: out[i,j] = j<=i ? raw[i,j]*scale : -1e9
-                 * backward: d_raw_pre[i,j] = j<=i ? d_raw[i,j]*scale : 0
-                 *
-                 * But raw scores = Q_h @ K_h^T (unscaled), and scale_mask applies scale.
-                 * Actually in our forward, we fused the scale into the dot product directly.
-                 * scores_h[i,j] = dot * inv_sqrt_hd (for j<=i) or -1e9.
-                 * So d_dot[i,j] = d_raw[i,j] * inv_sqrt_hd (for j<=i), 0 otherwise.
-                 *
-                 * Then: dot = sum_d q[i,h*hd+d]*k[j,h*hd+d]
-                 * d_q[i,h*hd+d] += sum_j d_dot[i,j]*k[j,h*hd+d]
-                 * d_k[j,h*hd+d] += sum_i d_dot[i,j]*q[i,h*hd+d]
-                 */
-                for (int i = 0; i < T; i++) {
-                    for (int j = 0; j <= i; j++) {
-                        double dd = d_raw[i * T + j] * inv_sqrt_hd;
-                        for (int d = 0; d < hd; d++) {
-                            d_q[i * C + h * hd + d] += dd * k[j * C + h * hd + d];
-                            d_k[j * C + h * hd + d] += dd * q[i * C + h * hd + d];
-                        }
-                    }
-                }
-
-                xfree(d_raw);
-            }
+            /* scores = Q_h @ K_h^T / sqrt(hd) backward:
+             *   d_Q_h += d_raw @ K_h / sqrt(hd)
+             *   d_K_h += d_raw^T @ Q_h / sqrt(hd) */
+            gemm(0, 0, T, hd, T, inv_sqrt_hd, d_raw, T, k + col, C, 1.0, d_q + col, C);
+            gemm(1, 0, T, hd, T, inv_sqrt_hd, d_raw, T, q + col, C, 1.0, d_k + col, C);
         }
+        xfree(d_raw);
 
         /* ---- Q, K, V projection backward ---- */
         /* q = ln1_out @ wq, etc. */
@@ -1557,6 +1529,8 @@ static VALUE fused_set_lr_rb(VALUE self, VALUE handle, VALUE rlr) {
 void Init_native(void) {
     VALUE mMicroGPT = rb_define_module("MicroGPT");
     VALUE mNative = rb_define_module_under(mMicroGPT, "Native");
+    /* Which BLAS matmul uses ("OpenBLAS", "Accelerate", ...), or "none" */
+    rb_define_const(mNative, "BLAS", rb_str_freeze(rb_str_new_cstr(MICROGPT_BLAS)));
 
     rb_define_module_function(mNative, "matmul_forward", natv_matmul_fwd, 5);
     rb_define_module_function(mNative, "matmul_backward", natv_matmul_bwd, 8);

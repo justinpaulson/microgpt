@@ -25,6 +25,17 @@ class FusedTrainerTest < MicroGPTTest
     assert_all_close ruby.state[:adam_v], fused.state[:adam_v], 1e-10, 'adam_v'
   end
 
+  # More heads and a longer context, so each head is a narrow column block
+  # of q/k/v read with a row stride, and the causal mask covers more entries.
+  def test_training_matches_autograd_trainer_with_more_heads
+    shape = { n_embd: 24, n_head: 4, block_size: 20 }
+    ruby = build_trainer(build_model(**shape), fused: false)
+    fused = build_trainer(build_model(**shape), fused: true)
+
+    assert_all_close train(ruby, 5), train(fused, 5), 1e-10, 'losses'
+    assert_all_close weights(ruby.model), weights(fused.sync_model!), 1e-10, 'weights'
+  end
+
   def test_forward_logits_match_model_at_every_length
     model = build_model
     fused = MicroGPT::FusedTrainer.new(model)

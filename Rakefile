@@ -4,7 +4,7 @@ require 'rake/clean'
 require 'rake/testtask'
 
 EXT_DIR = 'ext/microgpt'
-CLEAN.include("#{EXT_DIR}/Makefile", "#{EXT_DIR}/*.o", "#{EXT_DIR}/mkmf.log")
+CLEAN.include("#{EXT_DIR}/Makefile", "#{EXT_DIR}/extconf.h", "#{EXT_DIR}/*.o", "#{EXT_DIR}/mkmf.log")
 CLOBBER.include("#{EXT_DIR}/*.{so,bundle}")
 
 desc 'Build the C extension'

@@ -88,9 +88,11 @@ if options[:fused] && !MicroGPT.fused_available?
 end
 
 def engine_label(trainer)
-  return "fused C kernel" if trainer.is_a?(MicroGPT::FusedTrainer)
+  return "pure Ruby" unless defined?(MicroGPT::NATIVE)
 
-  defined?(MicroGPT::NATIVE) ? "Ruby autograd + C ops" : "pure Ruby"
+  blas = MicroGPT::Native::BLAS == "none" ? "no BLAS" : MicroGPT::Native::BLAS
+  engine = trainer.is_a?(MicroGPT::FusedTrainer) ? "fused C kernel" : "Ruby autograd + C ops"
+  "#{engine} (#{blas})"
 end
 
 def load_or_create_model(options)
