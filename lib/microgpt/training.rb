@@ -68,6 +68,26 @@ module MicroGPT
     end
   end
 
+  # Learning rates the CLI uses when none is given. Measured on generated
+  # stories and conversations (see the commit that set them): with the
+  # warmup and cosine decay of CosineSchedule, a peak of 3e-3 gave 9-14%
+  # lower validation loss than 1e-3; at a constant rate, 3e-3 was worse
+  # than 1e-3.
+  SCHEDULED_LR = 3e-3
+  CONSTANT_LR = 1e-3
+
+  # A fixed learning-rate multiplier, e.g. to train at a lower constant rate
+  # without changing the rate saved with the model.
+  class ConstantSchedule
+    def initialize(factor)
+      @factor = factor
+    end
+
+    def factor(_step)
+      @factor
+    end
+  end
+
   # Learning-rate multiplier for a training run: rises linearly over the
   # first `warmup` steps, then follows a cosine down to `min_ratio` at
   # `total` steps and stays there. Steps count from `start`, the trainer's

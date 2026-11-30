@@ -23,6 +23,23 @@ class CLITest < MicroGPTTest
     end
   end
 
+  def test_learning_rate_defaults
+    Dir.mktmpdir do |dir|
+      model = File.join(dir, 'tiny.bin')
+      out = run_cli('train', DATA, '--size', 'tiny', '--steps', '5', '--model', model)
+      assert_match(/lr 0\.003 \(\d+ warmup steps, then cosine decay to 0\.0003\)/, out)
+
+      # A constant rate is capped at 0.001 for the run, keeping the saved rate
+      out = run_cli('train', DATA, '--steps', '5', '--constant-lr', '--model', model)
+      assert_match(/lr 0\.001 \(constant\)/, out)
+      _, trainer = MicroGPT::Checkpoint.load(model, fused: false)
+      assert_equal 0.003, trainer.lr
+
+      out = run_cli('train', DATA, '--steps', '5', '--constant-lr', '--lr', '0.002', '--model', model)
+      assert_match(/lr 0\.002 \(constant\)/, out)
+    end
+  end
+
   def test_engine_selection
     Dir.mktmpdir do |dir|
       model = File.join(dir, 'tiny.bin')
