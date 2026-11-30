@@ -1,0 +1,81 @@
+# frozen_string_literal: true
+
+require_relative 'test_helper'
+
+# The fused C kernel must compute exactly what the Ruby autograd path does.
+class FusedTrainerTest < MicroGPTTest
+  def setup
+    skip_unless_fused
+  end
+
+  def test_build_trainer_prefers_fused_when_available
+    model = build_model
+    assert_instance_of MicroGPT::FusedTrainer, MicroGPT.build_trainer(model)
+    assert_instance_of MicroGPT::Trainer, MicroGPT.build_trainer(model, fused: false)
+  end
+
+  def test_training_matches_autograd_trainer
+    ruby = build_trainer(build_model, fused: false)
+    fused = build_trainer(build_model, fused: true)
+
+    assert_all_close train(ruby, 10), train(fused, 10), 1e-10, 'losses'
+    assert_equal 10, fused.step
+    assert_all_close weights(ruby.model), weights(fused.sync_model!), 1e-10, 'weights'
+    assert_all_close ruby.state[:adam_m], fused.state[:adam_m], 1e-10, 'adam_m'
+    assert_all_close ruby.state[:adam_v], fused.state[:adam_v], 1e-10, 'adam_v'
+  end
+
+  def test_forward_logits_match_model_at_every_length
+    model = build_model
+    fused = MicroGPT::FusedTrainer.new(model)
+    tokens = TEXT.bytes.first(model.config.block_size)
+
+    1.upto(tokens.length) do |len|
+      expected = MicroGPT.no_grad { model.forward_logits(tokens.first(len)) }
+      assert_all_close expected, fused.forward_logits(tokens.first(len)), 1e-10, "length #{len}"
+    end
+  end
+
+  def test_greedy_generation_matches_autograd_trainer
+    prompt = 'You: hi'.bytes
+    ruby = build_trainer(build_model, fused: false)
+    fused = build_trainer(build_model, fused: true)
+    train(ruby, 5)
+    train(fused, 5)
+
+    # 20 new tokens: longer than block_size, so the window slides
+    assert_equal ruby.generate(prompt, max_len: 20, temperature: 0),
+                 fused.generate(prompt, max_len: 20, temperature: 0)
+  end
+
+  def test_sync_model_copies_trained_weights
+    model = build_model
+    before = weights(model)
+    fused = build_trainer(model, fused: true)
+    train(fused, 3)
+    assert_equal before, weights(model), 'model untouched until sync'
+
+    fused.sync_model!
+    refute_equal before, weights(model)
+    tokens = TEXT.bytes.first(5)
+    assert_all_close MicroGPT.no_grad { model.forward_logits(tokens) }, fused.forward_logits(tokens), 1e-10
+  end
+
+  def test_rejects_tokens_outside_vocab
+    fused = MicroGPT::FusedTrainer.new(build_model)
+    handle = fused.instance_variable_get(:@handle)
+
+    assert_raises(ArgumentError) { fused.forward_logits([1, 256]) }
+    assert_raises(ArgumentError) { fused.forward_logits([-1]) }
+    assert_raises(ArgumentError) { fused.forward_logits([]) }
+    assert_raises(ArgumentError) { MicroGPT::FusedKernel.train_step(handle, [1, 2], [3, 999]) }
+    assert_raises(ArgumentError) { MicroGPT::FusedKernel.set_adam_state(handle, [0.0], [0.0]) }
+  end
+
+  def test_restore_rejects_unsupported_adam_settings
+    state = MicroGPT::Trainer.new(build_model, beta2: 0.95).state
+    fused = MicroGPT::FusedTrainer.new(build_model)
+    error = assert_raises(ArgumentError) { fused.restore_state(state) }
+    assert_match(/beta2/, error.message)
+  end
+end
