@@ -14,7 +14,8 @@ module MicroGPT
   #
   # Tensors: the weights by name ("wte", "layers.0.wq", ...), the Adam moments
   # ("adam_m.wte", "adam_v.wte", ...) as 8-byte doubles so training resumes
-  # exactly, and the training corpus packed as 1-, 2- or 4-byte token ids.
+  # exactly, and the training and validation corpora ("corpus", "val_corpus")
+  # packed as 1-, 2- or 4-byte token ids.
   #
   # Loading only parses JSON and unpacks numbers, so it cannot run code. The
   # earlier format was a Ruby Marshal dump, which can; those files load only
@@ -55,14 +56,15 @@ module MicroGPT
       { 'adam_m' => state[:adam_m], 'adam_v' => state[:adam_v] }.each do |kind, moments|
         names.zip(model.param_tensors, moments) { |name, p, m| tensors << ["#{kind}.#{name}", 'F64', p.shape, m] }
       end
-      corpus = state[:corpus]
-      tensors << ['corpus', token_dtype(model.config.vocab_size), [corpus.length], corpus]
+      dtype = token_dtype(model.config.vocab_size)
+      tensors << ['corpus', dtype, [state[:corpus].length], state[:corpus]]
+      tensors << ['val_corpus', dtype, [state[:val_corpus].length], state[:val_corpus]]
 
       metadata = {
         'format' => FORMAT,
         'format_version' => FORMAT_VERSION.to_s,
         'config' => JSON.generate(model.config.to_h),
-        'trainer' => JSON.generate(state.slice(:step, :lr, :beta1, :beta2, :eps)),
+        'trainer' => JSON.generate(state.slice(:step, :lr, :beta1, :beta2, :eps, :batch_size, :grad_clip)),
       }
       metadata['bpe_merges'] = JSON.generate(Tokenizer.bpe.merges) if Tokenizer.bpe?
 
@@ -108,6 +110,7 @@ module MicroGPT
       state[:adam_m] = model.named_params.map { |name, p| read.("adam_m.#{name}", p.shape) }
       state[:adam_v] = model.named_params.map { |name, p| read.("adam_v.#{name}", p.shape) }
       state[:corpus] = read.('corpus')
+      state[:val_corpus] = read.('val_corpus') if header.key?('val_corpus') # absent before validation sets
 
       trainer = MicroGPT.build_trainer(model, fused: fused)
       trainer.restore_state(state)

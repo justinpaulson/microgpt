@@ -139,6 +139,8 @@ module MicroGPT
       puts "  step:   #{@trainer.step}"
       puts "  corpus: #{format_bytes(@trainer.corpus.length)}"
       puts "  loss:   #{avg_loss} (avg last 100)"
+      val = @training_mutex.synchronize { @trainer.evaluate(max_windows: 16) }
+      puts "  val:    #{format('%.4f', val)} (#{format_bytes(@trainer.val_corpus.length)} held out)" if val
       puts ""
     end
 

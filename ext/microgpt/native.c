@@ -619,7 +619,7 @@ typedef struct {
     int n_params;
 
     /* Optimizer hyperparameters */
-    double lr, beta1, beta2, eps;
+    double beta1, beta2, eps;
     int step;
 
     /* Parameters (contiguous) and their gradients */
@@ -821,15 +821,14 @@ static const rb_data_type_t gpt_model_type = {
 /* ================ Ruby API Functions ============================= */
 /* ================================================================== */
 
-/* fused_init(n_embd, n_layer, n_head, block_size, vocab_size, lr) -> handle */
+/* fused_init(n_embd, n_layer, n_head, block_size, vocab_size) -> handle */
 static VALUE fused_init(VALUE self, VALUE rn_embd, VALUE rn_layer, VALUE rn_head,
-                        VALUE rblock_size, VALUE rvocab_size, VALUE rlr) {
+                        VALUE rblock_size, VALUE rvocab_size) {
     int n_embd = NUM2INT(rn_embd);
     int n_layer = NUM2INT(rn_layer);
     int n_head = NUM2INT(rn_head);
     int block_size = NUM2INT(rblock_size);
     int vocab_size = NUM2INT(rvocab_size);
-    double lr = NUM2DBL(rlr);
 
     GPTModel *m = ALLOC(GPTModel);
     memset(m, 0, sizeof(GPTModel));
@@ -840,7 +839,6 @@ static VALUE fused_init(VALUE self, VALUE rn_embd, VALUE rn_layer, VALUE rn_head
     m->head_dim = n_embd / n_head;
     m->block_size = block_size;
     m->vocab_size = vocab_size;
-    m->lr = lr;
     m->beta1 = 0.9;
     m->beta2 = 0.99;
     m->eps = 1e-8;
@@ -1115,8 +1113,8 @@ static void fused_backward_pass(GPTModel *m, int T, int *input, int *targets) {
     double *grads = m->grads;
     double *acts = m->acts;
 
-    /* Zero all gradients */
-    memset(grads, 0, (size_t)m->n_params * sizeof(double));
+    /* Gradients accumulate across calls (a batch of windows) until
+     * fused_update applies and zeroes them. */
 
     /* ---- Recompute activation pointers (same layout as forward) ---- */
     int aoff = 0;
@@ -1348,7 +1346,9 @@ static void fused_backward_pass(GPTModel *m, int T, int *input, int *targets) {
 /* ================ Adam Optimizer ================================= */
 /* ================================================================== */
 
-static void fused_adam_update(GPTModel *m) {
+/* Adam step on the accumulated gradients, each multiplied by mult (batch
+ * averaging and clipping). Matches Trainer#adam_update. */
+static void fused_adam_update(GPTModel *m, double lr, double mult) {
     m->step++;
     double bc1 = 1.0 / (1.0 - pow(m->beta1, m->step));
     double bc2 = 1.0 / (1.0 - pow(m->beta2, m->step));
@@ -1359,10 +1359,10 @@ static void fused_adam_update(GPTModel *m) {
     double *grads  = m->grads;
     double *am     = m->adam_m;
     double *av     = m->adam_v;
-    double lr = m->lr, eps = m->eps, b1 = m->beta1, b2 = m->beta2;
+    double eps = m->eps, b1 = m->beta1, b2 = m->beta2;
 
     for (int i = 0; i < m->n_params; i++) {
-        double g = grads[i];
+        double g = grads[i] * mult;
         am[i] = b1 * am[i] + ob1 * g;
         av[i] = b2 * av[i] + ob2 * g * g;
         params[i] -= lr * (am[i] * bc1) / (sqrt(av[i] * bc2) + eps);
@@ -1385,11 +1385,8 @@ static void copy_tokens(VALUE rtokens, int *buf, long T, int vocab_size, const c
     }
 }
 
-/* fused_train_step(handle, input_tokens, target_tokens) -> loss (Float) */
-static VALUE fused_train_step_rb(VALUE self, VALUE handle, VALUE rinput, VALUE rtargets) {
-    GPTModel *m;
-    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
-
+/* Check a training window and copy it into the kernel. Returns its length. */
+static long load_window(GPTModel *m, VALUE rinput, VALUE rtargets) {
     long T = RARRAY_LEN(rinput);
     if (T > m->block_size)
         rb_raise(rb_eArgError, "Sequence length %ld exceeds block_size %d", T, m->block_size);
@@ -1400,18 +1397,55 @@ static VALUE fused_train_step_rb(VALUE self, VALUE handle, VALUE rinput, VALUE r
 
     copy_tokens(rinput, m->input_tokens, T, m->vocab_size, "input");
     copy_tokens(rtargets, m->target_tokens, T, m->vocab_size, "target");
+    return T;
+}
 
-    /* Recompute activation workspace if T changed (always fits, just recalc pointers) */
-    /* Forward pass */
+/* fused_accumulate(handle, input_tokens, target_tokens) -> loss (Float)
+ * Forward and backward pass on one window, adding its gradients to those
+ * accumulated since the last update. */
+static VALUE fused_accumulate_rb(VALUE self, VALUE handle, VALUE rinput, VALUE rtargets) {
+    GPTModel *m;
+    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
+    long T = load_window(m, rinput, rtargets);
+
     double loss = fused_forward_pass(m, (int)T, m->input_tokens, m->target_tokens);
-
-    /* Backward pass */
     fused_backward_pass(m, (int)T, m->input_tokens, m->target_tokens);
-
-    /* Adam update */
-    fused_adam_update(m);
-
     return DBL2NUM(loss);
+}
+
+/* fused_loss(handle, input_tokens, target_tokens) -> loss (Float)
+ * Forward pass only (for validation): no gradients, no update. */
+static VALUE fused_loss_rb(VALUE self, VALUE handle, VALUE rinput, VALUE rtargets) {
+    GPTModel *m;
+    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
+    long T = load_window(m, rinput, rtargets);
+    return DBL2NUM(fused_forward_pass(m, (int)T, m->input_tokens, m->target_tokens));
+}
+
+/* fused_update(handle, lr, scale, clip) -> gradient norm (Float)
+ * Applies the accumulated gradients: scales them by `scale` (1 / batch size),
+ * measures their global norm, clips them to `clip` when clip > 0, takes an
+ * Adam step at learning rate `lr`, and zeroes them. Returns the norm before
+ * clipping. Matches Trainer#apply_update. */
+static VALUE fused_update_rb(VALUE self, VALUE handle, VALUE rlr, VALUE rscale, VALUE rclip) {
+    GPTModel *m;
+    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
+    double scale = NUM2DBL(rscale), clip = NUM2DBL(rclip);
+
+    double sumsq = 0.0;
+    for (int i = 0; i < m->n_params; i++) {
+        double g = m->grads[i] * scale;
+        sumsq += g * g;
+    }
+    double norm = sqrt(sumsq), mult = scale;
+    if (clip > 0.0) {
+        double factor = clip / (norm + 1e-6);
+        if (factor < 1.0) mult = scale * factor;
+    }
+
+    fused_adam_update(m, NUM2DBL(rlr), mult);
+    memset(m->grads, 0, (size_t)m->n_params * sizeof(double));
+    return DBL2NUM(norm);
 }
 
 /* ================================================================== */
@@ -1516,14 +1550,6 @@ static VALUE fused_set_step_rb(VALUE self, VALUE handle, VALUE rstep) {
     return Qnil;
 }
 
-/* fused_set_lr(handle, lr) -> nil */
-static VALUE fused_set_lr_rb(VALUE self, VALUE handle, VALUE rlr) {
-    GPTModel *m;
-    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
-    m->lr = NUM2DBL(rlr);
-    return Qnil;
-}
-
 /* ======================== Init ======================== */
 
 void Init_native(void) {
@@ -1554,14 +1580,15 @@ void Init_native(void) {
 
     /* Fused training kernel */
     VALUE mFused = rb_define_module_under(mMicroGPT, "FusedKernel");
-    rb_define_module_function(mFused, "init", fused_init, 6);
+    rb_define_module_function(mFused, "init", fused_init, 5);
     rb_define_module_function(mFused, "load_params", fused_load_params, 2);
     rb_define_module_function(mFused, "get_params", fused_get_params, 1);
-    rb_define_module_function(mFused, "train_step", fused_train_step_rb, 3);
+    rb_define_module_function(mFused, "accumulate", fused_accumulate_rb, 3);
+    rb_define_module_function(mFused, "loss", fused_loss_rb, 3);
+    rb_define_module_function(mFused, "update", fused_update_rb, 4);
     rb_define_module_function(mFused, "forward", fused_forward_rb, 2);
     rb_define_module_function(mFused, "step", fused_step_rb, 1);
     rb_define_module_function(mFused, "set_step", fused_set_step_rb, 2);
-    rb_define_module_function(mFused, "set_lr", fused_set_lr_rb, 2);
     rb_define_module_function(mFused, "get_adam_state", fused_get_adam_state_rb, 1);
     rb_define_module_function(mFused, "set_adam_state", fused_set_adam_state_rb, 3);
     rb_define_module_function(mFused, "free", fused_free_rb, 1);

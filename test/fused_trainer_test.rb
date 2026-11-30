@@ -79,7 +79,7 @@ class FusedTrainerTest < MicroGPTTest
     assert_raises(ArgumentError) { fused.forward_logits([1, 256]) }
     assert_raises(ArgumentError) { fused.forward_logits([-1]) }
     assert_raises(ArgumentError) { fused.forward_logits([]) }
-    assert_raises(ArgumentError) { MicroGPT::FusedKernel.train_step(handle, [1, 2], [3, 999]) }
+    assert_raises(ArgumentError) { MicroGPT::FusedKernel.accumulate(handle, [1, 2], [3, 999]) }
     assert_raises(ArgumentError) { MicroGPT::FusedKernel.set_adam_state(handle, [0.0], [0.0]) }
   end
 

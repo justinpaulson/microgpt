@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-# FusedTrainer: uses the fused C kernel for the entire training step.
-# All computation happens in C — no Ruby↔C conversion during training.
+# FusedTrainer: uses the fused C kernel for the forward pass, backward pass
+# and optimizer step; the training loop itself is shared with Trainer (see
+# Training).
 #
 # It is a drop-in replacement for Trainer: same constructor, the same
 # checkpoint state format (so checkpoints load under either trainer), and
@@ -16,15 +17,16 @@ module MicroGPT
 
   # The trainer to use for a model: the fused C kernel when the extension is
   # built (about 10x faster), otherwise the Ruby autograd Trainer.
-  def self.build_trainer(model, fused: fused_available?, lr: 1e-3)
-    return Trainer.new(model, lr: lr) unless fused
+  # Options (lr, batch_size, grad_clip) go to the trainer's constructor.
+  def self.build_trainer(model, fused: fused_available?, **opts)
+    return Trainer.new(model, **opts) unless fused
     raise ArgumentError, "the fused trainer needs the C extension (run `rake compile`)" unless fused_available?
 
-    FusedTrainer.new(model, lr: lr)
+    FusedTrainer.new(model, **opts)
   end
 
   class FusedTrainer
-    include Corpus
+    include Training
 
     # Adam hyperparameters fixed in the C kernel (ext/microgpt/native.c, fused_init).
     BETA1 = 0.9
@@ -33,25 +35,15 @@ module MicroGPT
 
     attr_reader :model
 
-    def initialize(model, lr: 1e-3)
+    def initialize(model, lr: 1e-3, batch_size: 1, grad_clip: 1.0)
       @model = model
       @config = model.config
-      @lr = lr
       @handle = FusedKernel.init(
         @config.n_embd, @config.n_layer, @config.n_head,
-        @config.block_size, @config.vocab_size, lr
+        @config.block_size, @config.vocab_size
       )
-      @corpus = []
+      init_training(lr: lr, batch_size: batch_size, grad_clip: grad_clip)
       FusedKernel.load_params(@handle, model.param_tensors.flat_map(&:data))
-    end
-
-    # Run a single training step on a random window from the corpus.
-    # Returns the loss value, or nil if corpus is too small.
-    def train_step
-      input, target = sample_window(@config.block_size)
-      return nil unless input
-
-      FusedKernel.train_step(@handle, input, target)
     end
 
     def step
@@ -87,16 +79,8 @@ module MicroGPT
     # the weights themselves are saved from the Model (after sync_model!).
     def state
       adam_m, adam_v = FusedKernel.get_adam_state(@handle)
-      {
-        step: step,
-        corpus: @corpus,
-        lr: @lr,
-        beta1: BETA1,
-        beta2: BETA2,
-        eps: EPS,
-        adam_m: split_by_param(adam_m),
-        adam_v: split_by_param(adam_v),
-      }
+      training_state.merge(step: step, beta1: BETA1, beta2: BETA2, eps: EPS,
+                           adam_m: split_by_param(adam_m), adam_v: split_by_param(adam_v))
     end
 
     # Restore trainer state saved by either Trainer or FusedTrainer.
@@ -108,12 +92,8 @@ module MicroGPT
                              "load it with the Ruby trainer instead"
       end
 
+      restore_training_state(s)
       FusedKernel.set_step(@handle, s[:step])
-      @corpus = s[:corpus]
-      if s[:lr]
-        @lr = s[:lr]
-        FusedKernel.set_lr(@handle, @lr)
-      end
       FusedKernel.set_adam_state(@handle, s[:adam_m].flatten, s[:adam_v].flatten) if s[:adam_m] && s[:adam_v]
     end
 
@@ -122,6 +102,18 @@ module MicroGPT
     end
 
     private
+
+    def accumulate(input, target)
+      FusedKernel.accumulate(@handle, input, target)
+    end
+
+    def window_loss(input, target)
+      FusedKernel.loss(@handle, input, target)
+    end
+
+    def apply_update(lr, scale, clip)
+      FusedKernel.update(@handle, lr, scale, clip)
+    end
 
     # Split a flat array laid out like the kernel's parameters into one array
     # per Model parameter tensor (the layout Trainer uses).

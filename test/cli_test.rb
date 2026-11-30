@@ -13,6 +13,8 @@ class CLITest < MicroGPTTest
       model = File.join(dir, 'new_dir', 'tiny.bin')
       out = run_cli('train', DATA, '--size', 'tiny', '--steps', '20', '--model', model)
       assert_match(/training done: 20 steps/, out)
+      assert_match(/held out for validation/, out)
+      assert_match(/validation loss \d+\.\d+/, out)
       assert File.exist?(model), "checkpoint not written:\n#{out}"
 
       out = run_cli('generate', '--model', model, '--temperature', '0', '--length', '20', 'You: hi')
