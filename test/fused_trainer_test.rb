@@ -47,6 +47,47 @@ class FusedTrainerTest < MicroGPTTest
     end
   end
 
+  # Generation reuses cached keys/values for positions whose tokens match
+  # the previous call. Every kind of change to the input must still give
+  # what a full forward pass gives.
+  def test_cached_forward_matches_full_forward
+    model = build_model
+    fused = MicroGPT::FusedTrainer.new(model)
+    bs = model.config.block_size
+    text = TEXT.bytes
+
+    inputs = [
+      text.first(3), text.first(4), text.first(bs),  # growing one or more tokens
+      text.first(bs),                                 # repeated
+      text.first(5),                                  # shrinking
+      text.first(2) + [120, 121, 122],                # changed after position 2
+      text[1, bs], text[2, bs],                       # a window sliding along
+      [65],                                           # a fresh one-token input
+    ]
+    inputs.each do |tokens|
+      expected = MicroGPT.no_grad { model.forward_logits(tokens) }
+      assert_all_close expected, fused.forward_logits(tokens), 1e-10, tokens.inspect
+    end
+  end
+
+  def test_cache_is_cleared_when_weights_change
+    model = build_model
+    fused = build_trainer(model, fused: true)
+    tokens = TEXT.bytes.first(6)
+    fused.forward_logits(tokens.first(5)) # fill the cache
+
+    train(fused, 1)
+    fused.sync_model!
+    assert_all_close MicroGPT.no_grad { model.forward_logits(tokens) }, fused.forward_logits(tokens), 1e-10,
+                     'after a training step'
+
+    fused.forward_logits(tokens.first(5))
+    other = build_model(seed: 9)
+    MicroGPT::FusedKernel.load_params(fused.instance_variable_get(:@handle), other.param_tensors.flat_map(&:data))
+    assert_all_close MicroGPT.no_grad { other.forward_logits(tokens) }, fused.forward_logits(tokens), 1e-10,
+                     'after loading weights'
+  end
+
   def test_greedy_generation_matches_autograd_trainer
     prompt = 'You: hi'.bytes
     ruby = build_trainer(build_model, fused: false)

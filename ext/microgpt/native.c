@@ -677,6 +677,14 @@ typedef struct {
     int *target_tokens;
     int max_seq_len;  /* = block_size */
 
+    /* Inference cache (see fused_forward_rb): each layer's keys and values
+     * for the first kv_len tokens of the last input, kept in kv_tokens. Any
+     * change to the weights empties it. */
+    double *kv_k, *kv_v;   /* n_layer * block_size * n_embd each */
+    int *kv_tokens;        /* block_size */
+    int kv_len;
+    double *kv_scratch;    /* one position's activations */
+
 } GPTModel;
 
 /* Compute total parameter count */
@@ -793,8 +801,16 @@ static void gpt_model_free(void *ptr) {
     if (m->layer_offsets) xfree(m->layer_offsets);
     if (m->input_tokens) xfree(m->input_tokens);
     if (m->target_tokens) xfree(m->target_tokens);
+    if (m->kv_k) xfree(m->kv_k);
+    if (m->kv_v) xfree(m->kv_v);
+    if (m->kv_tokens) xfree(m->kv_tokens);
+    if (m->kv_scratch) xfree(m->kv_scratch);
     xfree(m);
 }
+
+/* Doubles of scratch for one position: x, h, q, head outputs, a projection,
+ * the MLP hidden layer, one head's attention row, and the logits. */
+#define KV_SCRATCH(m) ((size_t)9 * (m)->n_embd + (m)->block_size + (m)->vocab_size)
 
 static size_t gpt_model_memsize(const void *ptr) {
     const GPTModel *m = (const GPTModel *)ptr;
@@ -804,6 +820,8 @@ static size_t gpt_model_memsize(const void *ptr) {
     sz += (size_t)m->dacts_size * sizeof(double);
     sz += (size_t)m->n_layer * sizeof(LayerOffsets);
     sz += (size_t)m->max_seq_len * 2 * sizeof(int);
+    sz += (size_t)m->n_layer * m->block_size * m->n_embd * 2 * sizeof(double); /* kv_k, kv_v */
+    sz += (size_t)m->block_size * sizeof(int) + KV_SCRATCH(m) * sizeof(double);
     return sz;
 }
 
@@ -868,6 +886,13 @@ static VALUE fused_init(VALUE self, VALUE rn_embd, VALUE rn_layer, VALUE rn_head
     m->input_tokens  = ALLOC_N(int, block_size);
     m->target_tokens = ALLOC_N(int, block_size);
 
+    /* Inference cache, empty */
+    m->kv_k = ALLOC_N(double, (size_t)n_layer * block_size * n_embd);
+    m->kv_v = ALLOC_N(double, (size_t)n_layer * block_size * n_embd);
+    m->kv_tokens = ALLOC_N(int, block_size);
+    m->kv_scratch = ALLOC_N(double, KV_SCRATCH(m));
+    m->kv_len = 0;
+
     init_offsets(m);
 
     return TypedData_Wrap_Struct(rb_cObject, &gpt_model_type, m);
@@ -884,6 +909,7 @@ static VALUE fused_load_params(VALUE self, VALUE handle, VALUE rparams) {
 
     for (long i = 0; i < len; i++)
         m->params[i] = NUM2DBL(rb_ary_entry(rparams, i));
+    m->kv_len = 0; /* cached keys/values came from the old weights */
 
     return Qnil;
 }
@@ -1445,6 +1471,7 @@ static VALUE fused_update_rb(VALUE self, VALUE handle, VALUE rlr, VALUE rscale, 
 
     fused_adam_update(m, NUM2DBL(rlr), mult);
     memset(m->grads, 0, (size_t)m->n_params * sizeof(double));
+    m->kv_len = 0; /* cached keys/values came from the old weights */
     return DBL2NUM(norm);
 }
 
@@ -1452,7 +1479,68 @@ static VALUE fused_update_rb(VALUE self, VALUE handle, VALUE rlr, VALUE rscale, 
 /* ================ Ruby API: Forward (inference) ================== */
 /* ================================================================== */
 
-/* fused_forward(handle, input_tokens) -> logits_array (last position only) */
+/* Run position t (token tok) through the model, given the cache holds
+ * positions 0..t-1, and store its keys and values in the cache. Returns its
+ * logits (in kv_scratch). The same arithmetic as fused_forward_pass, one
+ * row at a time; the causal mask leaves each position attending to 0..t. */
+static double *fused_forward_position(GPTModel *m, int t, int tok) {
+    int C = m->n_embd, H = m->n_head, hd = m->head_dim, V = m->vocab_size, B = m->block_size;
+    const double *params = m->params;
+    double inv_sqrt_hd = 1.0 / sqrt((double)hd);
+    double scale;
+
+    double *s = m->kv_scratch;
+    double *x = s;      s += C;      /* residual stream */
+    double *h = s;      s += C;      /* normed input to a sublayer */
+    double *q = s;      s += C;
+    double *heads = s;  s += C;      /* concatenated head outputs */
+    double *proj = s;   s += C;      /* wo or fc2 output */
+    double *hidden = s; s += 4 * C;  /* MLP hidden layer */
+    double *att = s;    s += B;      /* one head's attention row */
+    double *logits = s;
+
+    /* Embedding: rmsnorm(tok_emb + pos_emb) */
+    const double *wte = params + m->wte_offset, *wpe = params + m->wpe_offset;
+    for (int j = 0; j < C; j++) h[j] = wte[(size_t)tok * C + j] + wpe[(size_t)t * C + j];
+    fused_rmsnorm_fwd(h, x, &scale, 1, C);
+
+    for (int l = 0; l < m->n_layer; l++) {
+        const LayerOffsets *lo = &m->layer_offsets[l];
+        double *K = m->kv_k + (size_t)l * B * C;
+        double *Vc = m->kv_v + (size_t)l * B * C;
+
+        /* Attention: this position's q, k, v; k and v join the cache */
+        fused_rmsnorm_fwd(x, h, &scale, 1, C);
+        fused_matmul(h, params + lo->wq, q, 1, C, C, 1.0, 0.0);
+        fused_matmul(h, params + lo->wk, K + (size_t)t * C, 1, C, C, 1.0, 0.0);
+        fused_matmul(h, params + lo->wv, Vc + (size_t)t * C, 1, C, C, 1.0, 0.0);
+        for (int hh = 0; hh < H; hh++) {
+            int col = hh * hd;
+            gemm(0, 1, 1, t + 1, hd, inv_sqrt_hd, q + col, C, K + col, C, 0.0, att, t + 1);
+            fused_softmax_fwd(att, att, 1, t + 1);
+            gemm(0, 0, 1, hd, t + 1, 1.0, att, t + 1, Vc + col, C, 0.0, heads + col, C);
+        }
+        fused_matmul(heads, params + lo->wo, proj, 1, C, C, 1.0, 0.0);
+        for (int j = 0; j < C; j++) x[j] = proj[j] + x[j];
+
+        /* MLP */
+        fused_rmsnorm_fwd(x, h, &scale, 1, C);
+        fused_matmul(h, params + lo->fc1, hidden, 1, C, 4 * C, 1.0, 0.0);
+        for (int j = 0; j < 4 * C; j++) hidden[j] = hidden[j] > 0.0 ? hidden[j] : 0.0;
+        fused_matmul(hidden, params + lo->fc2, proj, 1, 4 * C, C, 1.0, 0.0);
+        for (int j = 0; j < C; j++) x[j] = proj[j] + x[j];
+    }
+
+    fused_matmul(x, params + m->lm_head_offset, logits, 1, C, V, 1.0, 0.0);
+    m->kv_tokens[t] = tok;
+    return logits;
+}
+
+/* fused_forward(handle, input_tokens) -> logits_array (last position only)
+ * For generation. Positions whose tokens match the previous call's (from the
+ * start) are taken from the cache, so extending the input by one token costs
+ * one position. A different prefix, such as a context window that has slid
+ * along, is computed again from position 0. */
 static VALUE fused_forward_rb(VALUE self, VALUE handle, VALUE rinput) {
     GPTModel *m;
     TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
@@ -1465,22 +1553,16 @@ static VALUE fused_forward_rb(VALUE self, VALUE handle, VALUE rinput) {
 
     copy_tokens(rinput, m->input_tokens, T, m->vocab_size, "input");
 
-    fused_forward_pass(m, (int)T, m->input_tokens, NULL);
+    int n = 0;
+    while (n < m->kv_len && n < T && m->kv_tokens[n] == m->input_tokens[n]) n++;
+    if (n == T) n = (int)T - 1; /* the last position's logits are not cached */
 
-    /* Extract logits for last position */
-    int C = m->n_embd, V = m->vocab_size, H = m->n_head;
-    int per_layer_acts =
-        (int)T * C + (int)T + (int)T * C + (int)T * C + (int)T * C + (int)T * C +
-        H * (int)T * (int)T + H * (int)T * (int)T + (int)T * C + (int)T * C + (int)T * C +
-        (int)T * C + (int)T + (int)T * C + (int)T * 4 * C + (int)T * 4 * C + (int)T * C;
+    double *logits = NULL;
+    for (int t = n; t < T; t++)
+        logits = fused_forward_position(m, t, m->input_tokens[t]);
+    m->kv_len = (int)T;
 
-    int layer_acts_base = (int)T * C + (int)T + (int)T * C;
-    int logits_offset = layer_acts_base + m->n_layer * per_layer_acts;
-    double *logits = m->acts + logits_offset;
-
-    /* Return logits for last position: logits[(T-1)*V .. T*V-1] */
-    double *last_logits = logits + (T - 1) * V;
-    return dbls_to_ary(last_logits, V);
+    return dbls_to_ary(logits, m->vocab_size);
 }
 
 /* ================================================================== */
@@ -1511,6 +1593,9 @@ static VALUE fused_free_rb(VALUE self, VALUE handle) {
     if (m->adam_v) { xfree(m->adam_v); m->adam_v = NULL; }
     if (m->acts)   { xfree(m->acts);   m->acts   = NULL; }
     if (m->dacts)  { xfree(m->dacts);  m->dacts  = NULL; }
+    if (m->kv_k)   { xfree(m->kv_k);   m->kv_k   = NULL; }
+    if (m->kv_v)   { xfree(m->kv_v);   m->kv_v   = NULL; }
+    m->kv_len = 0;
 
     return Qnil;
 }
