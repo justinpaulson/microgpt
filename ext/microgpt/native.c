@@ -1401,6 +1401,18 @@ static void fused_adam_update(GPTModel *m) {
 /* ================ Ruby API: Train Step =========================== */
 /* ================================================================== */
 
+/* Copy a Ruby array of token ids into buf, raising if any id is outside
+ * [0, vocab_size). The kernel indexes embedding rows with these directly. */
+static void copy_tokens(VALUE rtokens, int *buf, long T, int vocab_size, const char *what) {
+    for (long i = 0; i < T; i++) {
+        int tok = NUM2INT(rb_ary_entry(rtokens, i));
+        if (tok < 0 || tok >= vocab_size)
+            rb_raise(rb_eArgError, "%s token %d at position %ld is outside vocab (size %d)",
+                     what, tok, i, vocab_size);
+        buf[i] = tok;
+    }
+}
+
 /* fused_train_step(handle, input_tokens, target_tokens) -> loss (Float) */
 static VALUE fused_train_step_rb(VALUE self, VALUE handle, VALUE rinput, VALUE rtargets) {
     GPTModel *m;
@@ -1409,14 +1421,13 @@ static VALUE fused_train_step_rb(VALUE self, VALUE handle, VALUE rinput, VALUE r
     long T = RARRAY_LEN(rinput);
     if (T > m->block_size)
         rb_raise(rb_eArgError, "Sequence length %ld exceeds block_size %d", T, m->block_size);
+    if (T < 1)
+        rb_raise(rb_eArgError, "Sequence must contain at least one token");
     if (RARRAY_LEN(rtargets) != T)
         rb_raise(rb_eArgError, "Input and target lengths must match");
 
-    /* Convert tokens */
-    for (long i = 0; i < T; i++) {
-        m->input_tokens[i]  = NUM2INT(rb_ary_entry(rinput, i));
-        m->target_tokens[i] = NUM2INT(rb_ary_entry(rtargets, i));
-    }
+    copy_tokens(rinput, m->input_tokens, T, m->vocab_size, "input");
+    copy_tokens(rtargets, m->target_tokens, T, m->vocab_size, "target");
 
     /* Recompute activation workspace if T changed (always fits, just recalc pointers) */
     /* Forward pass */
@@ -1443,9 +1454,10 @@ static VALUE fused_forward_rb(VALUE self, VALUE handle, VALUE rinput) {
     long T = RARRAY_LEN(rinput);
     if (T > m->block_size)
         rb_raise(rb_eArgError, "Sequence length %ld exceeds block_size %d", T, m->block_size);
+    if (T < 1)
+        rb_raise(rb_eArgError, "Sequence must contain at least one token");
 
-    for (long i = 0; i < T; i++)
-        m->input_tokens[i] = NUM2INT(rb_ary_entry(rinput, i));
+    copy_tokens(rinput, m->input_tokens, T, m->vocab_size, "input");
 
     fused_forward_pass(m, (int)T, m->input_tokens, NULL);
 
@@ -1514,6 +1526,9 @@ static VALUE fused_get_adam_state_rb(VALUE self, VALUE handle) {
 static VALUE fused_set_adam_state_rb(VALUE self, VALUE handle, VALUE rm, VALUE rv) {
     GPTModel *m;
     TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
+    if (RARRAY_LEN(rm) != m->n_params || RARRAY_LEN(rv) != m->n_params)
+        rb_raise(rb_eArgError, "Expected %d Adam moments, got %ld and %ld",
+                 m->n_params, RARRAY_LEN(rm), RARRAY_LEN(rv));
     for (long i = 0; i < m->n_params; i++) {
         m->adam_m[i] = NUM2DBL(rb_ary_entry(rm, i));
         m->adam_v[i] = NUM2DBL(rb_ary_entry(rv, i));
@@ -1526,6 +1541,14 @@ static VALUE fused_set_step_rb(VALUE self, VALUE handle, VALUE rstep) {
     GPTModel *m;
     TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
     m->step = NUM2INT(rstep);
+    return Qnil;
+}
+
+/* fused_set_lr(handle, lr) -> nil */
+static VALUE fused_set_lr_rb(VALUE self, VALUE handle, VALUE rlr) {
+    GPTModel *m;
+    TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
+    m->lr = NUM2DBL(rlr);
     return Qnil;
 }
 
@@ -1564,6 +1587,7 @@ void Init_native(void) {
     rb_define_module_function(mFused, "forward", fused_forward_rb, 2);
     rb_define_module_function(mFused, "step", fused_step_rb, 1);
     rb_define_module_function(mFused, "set_step", fused_set_step_rb, 2);
+    rb_define_module_function(mFused, "set_lr", fused_set_lr_rb, 2);
     rb_define_module_function(mFused, "get_adam_state", fused_get_adam_state_rb, 1);
     rb_define_module_function(mFused, "set_adam_state", fused_set_adam_state_rb, 3);
     rb_define_module_function(mFused, "free", fused_free_rb, 1);

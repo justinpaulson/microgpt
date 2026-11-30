@@ -102,7 +102,7 @@ module MicroGPT
       prompt = "You: #{input}\nBot:"
       prompt_tokens = Tokenizer.encode(prompt)
 
-      output_tokens = @model.generate(
+      output_tokens = @trainer.generate(
         prompt_tokens,
         max_len: 150,
         temperature: @temperature,
@@ -120,7 +120,7 @@ module MicroGPT
       sample = nil
       @training_mutex.synchronize do
         # Start from a newline character
-        tokens = @model.generate([10], max_len: len, temperature: @temperature)
+        tokens = @trainer.generate([10], max_len: len, temperature: @temperature)
         sample = Tokenizer.decode(tokens)
       end
       puts "\n--- sample (#{len} tokens) ---"

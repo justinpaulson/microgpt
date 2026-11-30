@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+
 module MicroGPT
   module Checkpoint
     def self.save(path, model:, trainer:)
-      dir = File.dirname(path)
-      Dir.mkdir(dir) unless Dir.exist?(dir)
+      FileUtils.mkdir_p(File.dirname(path))
+      trainer.sync_model! # the fused kernel holds the live weights
 
       data = {
         config: {
@@ -22,7 +24,9 @@ module MicroGPT
       File.size(path)
     end
 
-    def self.load(path)
+    # Returns [model, trainer]. The trainer is a FusedTrainer when fused is
+    # true; checkpoints load the same way under either trainer.
+    def self.load(path, fused: MicroGPT.fused_available?)
       data = Marshal.load(File.binread(path))
 
       # Restore BPE tokenizer if present
@@ -39,7 +43,7 @@ module MicroGPT
         param.data.replace(saved_data)
       end
 
-      trainer = Trainer.new(model)
+      trainer = MicroGPT.build_trainer(model, fused: fused)
       trainer.restore_state(data[:trainer])
 
       [model, trainer]

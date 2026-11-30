@@ -13,6 +13,9 @@ CHECKPOINTS_DIR = File.expand_path('../checkpoints', __dir__)
 def resolve_model(name)
   return name if File.exist?(name)
 
+  # Anything with a directory part is a path: use it as given
+  return name if name.include?(File::SEPARATOR)
+
   # Try with .bin extension
   with_ext = name.end_with?('.bin') ? name : "#{name}.bin"
   full = File.join(CHECKPOINTS_DIR, with_ext)
@@ -35,11 +38,13 @@ def resolve_model(name)
 end
 
 options = {
-  model_path: 'checkpoints/model.bin',
+  model_path: File.join(CHECKPOINTS_DIR, 'model.bin'),
   size: :small,
   steps: 1000,
   temperature: 0.8,
+  length: 300,
   lr: 1e-3,
+  fused: MicroGPT.fused_available?,
 }
 
 parser = OptionParser.new do |opts|
@@ -64,9 +69,11 @@ parser = OptionParser.new do |opts|
   opts.on("--size SIZE", [:tiny, :small, :medium, :large], "Model size: tiny, small, medium, large (default: small)") { |v| options[:size] = v }
   opts.on("--steps N", Integer, "Training steps for train command (default: 1000)") { |v| options[:steps] = v }
   opts.on("--temperature T", Float, "Generation temperature (default: 0.8)") { |v| options[:temperature] = v }
+  opts.on("--length N", Integer, "Tokens to generate for generate command (default: 300)") { |v| options[:length] = v }
   opts.on("--lr RATE", Float, "Learning rate (default: 0.001)") { |v| options[:lr] = v }
   opts.on("--bpe N", Integer, "Train BPE tokenizer with N merges (e.g. 2000)") { |v| options[:bpe] = v }
   opts.on("--no-train", "Chat without background training (static mode)") { options[:no_train] = true }
+  opts.on("--[no-]fused", "Use the fused C training kernel (default: on when the C extension is built)") { |v| options[:fused] = v }
   opts.on("-h", "--help", "Show this help") { puts opts; exit }
 end
 
@@ -74,12 +81,24 @@ command = ARGV.shift
 parser.parse!(ARGV)
 options[:model_path] = resolve_model(options[:model_path])
 
+if options[:fused] && !MicroGPT.fused_available?
+  puts "--fused needs the C extension. Build it with: rake compile"
+  exit 1
+end
+
+def engine_label(trainer)
+  return "fused C kernel" if trainer.is_a?(MicroGPT::FusedTrainer)
+
+  defined?(MicroGPT::NATIVE) ? "Ruby autograd + C ops" : "pure Ruby"
+end
+
 def load_or_create_model(options)
   if MicroGPT::Checkpoint.exists?(options[:model_path])
     puts "Loading model from #{options[:model_path]}..."
-    model, trainer = MicroGPT::Checkpoint.load(options[:model_path])
+    model, trainer = MicroGPT::Checkpoint.load(options[:model_path], fused: options[:fused])
     bpe_info = MicroGPT::Tokenizer.bpe? ? " | BPE vocab #{MicroGPT::Tokenizer.vocab_size}" : ""
     puts "  #{model.num_params} params | step #{trainer.step} | corpus #{trainer.corpus.length} bytes#{bpe_info}"
+    puts "  engine: #{engine_label(trainer)}"
     [model, trainer]
   else
     config = MicroGPT::Config.preset(options[:size])
@@ -87,8 +106,9 @@ def load_or_create_model(options)
     bpe_info = MicroGPT::Tokenizer.bpe? ? " | BPE vocab #{config.vocab_size}" : ""
     puts "Creating new #{options[:size]} model..."
     model = MicroGPT::Model.new(config)
-    trainer = MicroGPT::Trainer.new(model, lr: options[:lr])
+    trainer = MicroGPT.build_trainer(model, fused: options[:fused], lr: options[:lr])
     puts "  #{model.num_params} params | #{config.n_layer}L/#{config.n_embd}D/#{config.n_head}H/#{config.block_size}ctx#{bpe_info}"
+    puts "  engine: #{engine_label(trainer)}"
     [model, trainer]
   end
 end
@@ -143,10 +163,8 @@ when "train"
 
     if (step + 1) % 500 == 0
       puts "\n\n  --- sample @ step #{step + 1} ---"
-      MicroGPT.no_grad do
-        tokens = model.generate([10], max_len: 150, temperature: options[:temperature])
-        puts "  " + MicroGPT::Tokenizer.decode(tokens).gsub("\n", "\n  ")
-      end
+      tokens = trainer.generate([10], max_len: 150, temperature: options[:temperature])
+      puts "  " + MicroGPT::Tokenizer.decode(tokens).gsub("\n", "\n  ")
       puts "  ---\n\n"
     end
   end
@@ -173,7 +191,7 @@ when "generate"
     exit 1
   end
 
-  model, trainer = load_or_create_model(options)
+  _model, trainer = load_or_create_model(options)
 
   prompt = if ARGV.empty?
     ""
@@ -184,11 +202,8 @@ when "generate"
   prompt_tokens = prompt.empty? ? [10] : MicroGPT::Tokenizer.encode(prompt)
   puts "" if prompt.empty?
 
-  MicroGPT.no_grad do
-    tokens = model.generate(prompt_tokens, max_len: 300, temperature: options[:temperature])
-    output = MicroGPT::Tokenizer.decode(tokens)
-    puts output
-  end
+  tokens = trainer.generate(prompt_tokens, max_len: options[:length], temperature: options[:temperature])
+  puts MicroGPT::Tokenizer.decode(tokens)
 
 else
   puts parser.help

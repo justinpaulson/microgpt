@@ -2,60 +2,72 @@
 
 # FusedTrainer: uses the fused C kernel for the entire training step.
 # All computation happens in C — no Ruby↔C conversion during training.
+#
+# It is a drop-in replacement for Trainer: same constructor, the same
+# checkpoint state format (so checkpoints load under either trainer), and
+# the same generate/sync_model! methods. The kernel keeps its own copy of
+# the weights; sync_model! copies them back into the Model.
 
 module MicroGPT
-  class FusedTrainer
-    attr_reader :step, :corpus
+  # True when the C extension (and with it the fused kernel) is loaded.
+  def self.fused_available?
+    defined?(FusedKernel) == 'constant'
+  end
 
-    def initialize(config, lr: 1e-3)
-      @config = config
+  # The trainer to use for a model: the fused C kernel when the extension is
+  # built (about 10x faster), otherwise the Ruby autograd Trainer.
+  def self.build_trainer(model, fused: fused_available?, lr: 1e-3)
+    return Trainer.new(model, lr: lr) unless fused
+    raise ArgumentError, "the fused trainer needs the C extension (run `rake compile`)" unless fused_available?
+
+    FusedTrainer.new(model, lr: lr)
+  end
+
+  class FusedTrainer
+    include Corpus
+
+    # Adam hyperparameters fixed in the C kernel (ext/microgpt/native.c, fused_init).
+    BETA1 = 0.9
+    BETA2 = 0.99
+    EPS = 1e-8
+
+    attr_reader :model
+
+    def initialize(model, lr: 1e-3)
+      @model = model
+      @config = model.config
+      @lr = lr
       @handle = FusedKernel.init(
-        config.n_embd, config.n_layer, config.n_head,
-        config.block_size, config.vocab_size, lr
+        @config.n_embd, @config.n_layer, @config.n_head,
+        @config.block_size, @config.vocab_size, lr
       )
       @corpus = []
-      @lr = lr
+      FusedKernel.load_params(@handle, model.param_tensors.flat_map(&:data))
     end
 
-    def add_text(text)
-      chunk_size = Tokenizer.bpe? ? 100_000 : text.length
-      i = 0
-      while i < text.length
-        chunk = text[i, chunk_size]
-        @corpus.concat(Tokenizer.encode(chunk))
-        i += chunk_size
-        if Tokenizer.bpe? && text.length > chunk_size * 5
-          print "\r  encoding... #{(i * 100 / text.length).clamp(0, 100)}%"
-        end
-      end
-      puts "\r  encoding... done!        " if Tokenizer.bpe? && text.length > chunk_size * 5
-    end
-
+    # Run a single training step on a random window from the corpus.
+    # Returns the loss value, or nil if corpus is too small.
     def train_step
-      bs = @config.block_size
-      return nil if @corpus.length < bs + 1
+      input, target = sample_window(@config.block_size)
+      return nil unless input
 
-      idx = rand(@corpus.length - bs - 1)
-      input = @corpus[idx, bs]
-      target = @corpus[idx + 1, bs]
-
-      loss = FusedKernel.train_step(@handle, input, target)
-      loss
+      FusedKernel.train_step(@handle, input, target)
     end
 
     def step
       FusedKernel.step(@handle)
     end
 
-    # Load params from a Model object (for initializing from existing weights)
-    def load_from_model(model)
-      params_flat = model.param_tensors.flat_map(&:data)
-      FusedKernel.load_params(@handle, params_flat)
-    end
-
-    # Get params back as a flat array (for checkpointing)
-    def get_params
-      FusedKernel.get_params(@handle)
+    # Copy the kernel's current weights into the Model's tensors.
+    def sync_model!
+      flat = FusedKernel.get_params(@handle)
+      offset = 0
+      @model.param_tensors.each do |p|
+        n = p.data.size
+        p.data.replace(flat[offset, n])
+        offset += n
+      end
+      @model
     end
 
     # Get logits for last position (for generation)
@@ -83,26 +95,38 @@ module MicroGPT
       tokens
     end
 
-    # Serialize state for checkpointing
+    # Serialize trainer state for checkpointing. Same format as Trainer#state;
+    # the weights themselves are saved from the Model (after sync_model!).
     def state
+      adam_m, adam_v = FusedKernel.get_adam_state(@handle)
       {
         step: step,
         corpus: @corpus,
         lr: @lr,
-        params: get_params,
-        adam_m: FusedKernel.get_adam_state(@handle)[0],
-        adam_v: FusedKernel.get_adam_state(@handle)[1],
+        beta1: BETA1,
+        beta2: BETA2,
+        eps: EPS,
+        adam_m: split_by_param(adam_m),
+        adam_v: split_by_param(adam_v),
       }
     end
 
+    # Restore trainer state saved by either Trainer or FusedTrainer.
     def restore_state(s)
-      FusedKernel.load_params(@handle, s[:params])
+      { beta1: BETA1, beta2: BETA2, eps: EPS }.each do |key, fixed|
+        next if s[key].nil? || s[key] == fixed
+
+        raise ArgumentError, "checkpoint uses #{key}=#{s[key]}, but the fused kernel only supports #{fixed}; " \
+                             "load it with the Ruby trainer instead"
+      end
+
       FusedKernel.set_step(@handle, s[:step])
       @corpus = s[:corpus]
-      @lr = s[:lr] if s[:lr]
-      if s[:adam_m] && s[:adam_v]
-        FusedKernel.set_adam_state(@handle, s[:adam_m], s[:adam_v])
+      if s[:lr]
+        @lr = s[:lr]
+        FusedKernel.set_lr(@handle, @lr)
       end
+      FusedKernel.set_adam_state(@handle, s[:adam_m].flatten, s[:adam_v].flatten) if s[:adam_m] && s[:adam_v]
     end
 
     def free
@@ -110,6 +134,18 @@ module MicroGPT
     end
 
     private
+
+    # Split a flat array laid out like the kernel's parameters into one array
+    # per Model parameter tensor (the layout Trainer uses).
+    def split_by_param(flat)
+      offset = 0
+      @model.param_tensors.map do |p|
+        n = p.data.size
+        chunk = flat[offset, n]
+        offset += n
+        chunk
+      end
+    end
 
     def sample_token(logits, temperature)
       vs = logits.length

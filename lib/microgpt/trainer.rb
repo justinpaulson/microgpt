@@ -1,8 +1,13 @@
 # frozen_string_literal: true
 
 module MicroGPT
+  # Trains a Model with the Ruby autograd engine (using the C ops in
+  # native_ops.rb when the extension is built). FusedTrainer has the same
+  # interface and runs the whole step in C; MicroGPT.build_trainer picks one.
   class Trainer
-    attr_reader :step, :corpus
+    include Corpus
+
+    attr_reader :step, :model
 
     def initialize(model, lr: 1e-3, beta1: 0.9, beta2: 0.99, eps: 1e-8)
       @model = model
@@ -16,36 +21,28 @@ module MicroGPT
       @adam_v = model.param_tensors.map { |p| Array.new(p.data.size, 0.0) }
     end
 
-    # Add text to the training corpus (encodes in chunks for progress reporting)
-    def add_text(text)
-      chunk_size = Tokenizer.bpe? ? 100_000 : text.length
-      i = 0
-      while i < text.length
-        chunk = text[i, chunk_size]
-        @corpus.concat(Tokenizer.encode(chunk))
-        i += chunk_size
-        if Tokenizer.bpe? && text.length > chunk_size * 5
-          print "\r  encoding... #{(i * 100 / text.length).clamp(0, 100)}%"
-        end
-      end
-      puts "\r  encoding... done!        " if Tokenizer.bpe? && text.length > chunk_size * 5
-    end
-
     # Run a single training step on a random window from the corpus.
     # Returns the loss value, or nil if corpus is too small.
     def train_step
-      bs = @model.config.block_size
-      return nil if @corpus.length < bs + 1
-
-      idx = rand(@corpus.length - bs - 1)
-      tokens = @corpus[idx, bs]
-      targets = @corpus[idx + 1, bs]
+      tokens, targets = sample_window(@model.config.block_size)
+      return nil unless tokens
 
       loss = @model.forward(tokens, targets)
       loss.backward
       adam_update
       @step += 1
       loss.data[0]
+    end
+
+    # Generate text with the current weights (see Model#generate).
+    def generate(prompt_tokens, **opts)
+      @model.generate(prompt_tokens, **opts)
+    end
+
+    # The model's weights are always current with this trainer, so there is
+    # nothing to copy back. FusedTrainer needs this before checkpointing.
+    def sync_model!
+      @model
     end
 
     # Serialize trainer state for checkpointing

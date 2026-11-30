@@ -1,7 +1,10 @@
 # frozen_string_literal: true
 
 # Load C extension and override Ops with native implementations.
-# Falls back to pure Ruby if extension is not compiled.
+# Falls back to pure Ruby if extension is not compiled, or if the
+# MICROGPT_PURE_RUBY environment variable is set (used by `rake test:pure`).
+
+return if ENV['MICROGPT_PURE_RUBY']
 
 ext_dir = File.expand_path('../../ext/microgpt', __dir__)
 $LOAD_PATH.unshift(ext_dir) unless $LOAD_PATH.include?(ext_dir)
