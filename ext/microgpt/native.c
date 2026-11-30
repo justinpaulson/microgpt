@@ -684,6 +684,7 @@ typedef struct {
     int *kv_tokens;        /* block_size */
     int kv_len;
     double *kv_scratch;    /* one position's activations */
+    double *fwd_logits;    /* logits of the last inference forward pass (in acts) */
 
 } GPTModel;
 
@@ -1029,6 +1030,12 @@ static double fused_forward_pass(GPTModel *m, int T, int *input, int *targets) {
         fused_matmul(ln1_out, wq, q, T, C, C, 1.0, 0.0);
         fused_matmul(ln1_out, wk, k, T, C, C, 1.0, 0.0);
         fused_matmul(ln1_out, wv, v, T, C, C, 1.0, 0.0);
+        if (targets == NULL) {
+            /* Inference: cache this layer's keys and values (fused_forward_rb) */
+            size_t layer = (size_t)l * m->block_size * C;
+            memcpy(m->kv_k + layer, k, (size_t)T * C * sizeof(double));
+            memcpy(m->kv_v + layer, v, (size_t)T * C * sizeof(double));
+        }
 
         /* Multi-head attention */
         double inv_sqrt_hd = 1.0 / sqrt((double)hd);
@@ -1105,7 +1112,10 @@ static double fused_forward_pass(GPTModel *m, int T, int *input, int *targets) {
     fused_matmul(x, lm_head, logits, T, C, V, 1.0, 0.0);
 
     /* ---- 4. Cross-entropy loss (if targets provided) ---- */
-    if (targets == NULL) return -1.0;
+    if (targets == NULL) {
+        m->fwd_logits = logits;
+        return -1.0;
+    }
 
     double loss = 0.0;
     for (int i = 0; i < T; i++) {
@@ -1537,10 +1547,10 @@ static double *fused_forward_position(GPTModel *m, int t, int tok) {
 }
 
 /* fused_forward(handle, input_tokens) -> logits_array (last position only)
- * For generation. Positions whose tokens match the previous call's (from the
- * start) are taken from the cache, so extending the input by one token costs
- * one position. A different prefix, such as a context window that has slid
- * along, is computed again from position 0. */
+ * For generation. When the input is the previous call's plus at most one
+ * token, the earlier positions come from the cache and only the last one is
+ * computed. Anything else (a new prompt, a context window that has slid
+ * along) runs the batched forward pass, which refills the cache. */
 static VALUE fused_forward_rb(VALUE self, VALUE handle, VALUE rinput) {
     GPTModel *m;
     TypedData_Get_Struct(handle, GPTModel, &gpt_model_type, m);
@@ -1555,11 +1565,15 @@ static VALUE fused_forward_rb(VALUE self, VALUE handle, VALUE rinput) {
 
     int n = 0;
     while (n < m->kv_len && n < T && m->kv_tokens[n] == m->input_tokens[n]) n++;
-    if (n == T) n = (int)T - 1; /* the last position's logits are not cached */
 
-    double *logits = NULL;
-    for (int t = n; t < T; t++)
-        logits = fused_forward_position(m, t, m->input_tokens[t]);
+    double *logits;
+    if (n >= T - 1) {
+        logits = fused_forward_position(m, (int)T - 1, m->input_tokens[T - 1]);
+    } else {
+        fused_forward_pass(m, (int)T, m->input_tokens, NULL);
+        memcpy(m->kv_tokens, m->input_tokens, (size_t)T * sizeof(int));
+        logits = m->fwd_logits + (size_t)(T - 1) * m->vocab_size;
+    }
     m->kv_len = (int)T;
 
     return dbls_to_ary(logits, m->vocab_size);
